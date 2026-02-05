@@ -54,6 +54,11 @@ class Persona:
     emotional_state: EmotionalState = EmotionalState.NEUTRAL
     fatigue_level: float = 0.0   # 0-1, increases over time
     trust_level: float = 0.0     # 0-1, increases with scammer engagement
+    
+    # Phase-specific persona drift parameters
+    cognitive_decline: float = 0.0  # 0-1, simulates mental fatigue
+    urgency_perception: float = 0.0  # 0-1, how urgent victim feels
+    skepticism_level: float = 0.2  # 0-1, natural skepticism
 
 class PersonaEngine:
     """Engine for managing and using persona profiles"""
@@ -64,6 +69,7 @@ class PersonaEngine:
         self.message_count = 0
         self.last_message_time = time.time()
         self.personality_quirks = self._generate_quirks()
+        self.current_phase = None  # Track conversation phase for persona evolution
         
     def _generate_quirks(self) -> dict:
         """Generate unique personality quirks based on persona"""
@@ -220,6 +226,111 @@ class PersonaEngine:
         
         # Increase message count
         self.message_count += 1
+    
+    def evolve_persona_by_phase(self, phase: str, turn_count: int):
+        """Dynamically evolve persona based on conversation phase and turn count"""
+        self.current_phase = phase
+        
+        # Phase-specific persona evolution
+        if phase == "identification":
+            # Initially skeptical, confused
+            self.persona.skepticism_level = 0.6
+            self.persona.trust_level = min(0.2, self.persona.trust_level)
+            self.persona.emotional_state = EmotionalState.SKEPTICAL if turn_count > 1 else EmotionalState.CONFUSED
+        
+        elif phase == "build_trust":
+            # Gradually increasing trust, decreasing skepticism
+            self.persona.trust_level = min(self.persona.trust_level + 0.15, 0.7)
+            self.persona.skepticism_level = max(self.persona.skepticism_level - 0.1, 0.1)
+            self.persona.urgency_perception += 0.1
+            self.persona.emotional_state = EmotionalState.FEARFUL
+        
+        elif phase == "extract_intelligence":
+            # High trust, moderate urgency, starting cognitive decline
+            self.persona.trust_level = min(self.persona.trust_level + 0.1, 0.9)
+            self.persona.urgency_perception = min(self.persona.urgency_perception + 0.15, 0.8)
+            self.persona.cognitive_decline = min(self.persona.cognitive_decline + 0.05, 0.5)
+            
+            # Emotional oscillation between fearful and compliant
+            if turn_count % 3 == 0:
+                self.persona.emotional_state = EmotionalState.DESPERATE
+            else:
+                self.persona.emotional_state = EmotionalState.FEARFUL
+        
+        elif phase == "delay_probe":
+            # Fatigue increases, confusion returns, urgency plateaus
+            self.persona.cognitive_decline = min(self.persona.cognitive_decline + 0.1, 0.8)
+            self.persona.fatigue_level = min(self.persona.fatigue_level + 0.15, 0.9)
+            self.persona.emotional_state = EmotionalState.CONFUSED
+        
+        elif phase == "safe_exit":
+            # High fatigue, returning skepticism
+            self.persona.fatigue_level = 1.0
+            self.persona.skepticism_level = min(self.persona.skepticism_level + 0.2, 0.6)
+            self.persona.emotional_state = EmotionalState.FEARFUL
+        
+        # Apply cognitive decline to mistake rate
+        self.persona.mistake_rate = min(0.15 + (self.persona.cognitive_decline * 0.2), 0.35)
+        self.persona.confusion_rate = min(0.3 + (self.persona.cognitive_decline * 0.3), 0.6)
+    
+    def inject_semantic_errors(self, text: str, scammer_context: str = "") -> str:
+        """
+        Inject semantic errors that provoke scammer correction
+        - Misremember details
+        - Confuse terminology  
+        - Make logical mistakes that require clarification
+        """
+        if random.random() > 0.3:  # 30% chance of semantic error
+            return text
+        
+        # Error types based on cognitive decline
+        error_probability = self.persona.cognitive_decline + 0.1
+        
+        if random.random() < error_probability:
+            error_type = random.choice(["misremember", "terminology", "logical"])
+            
+            if error_type == "misremember" and scammer_context:
+                # Misremember scammer's instructions
+                text = self._inject_misremembering(text, scammer_context)
+            
+            elif error_type == "terminology":
+                # Confuse technical terms
+                replacements = {
+                    "upi": "upi id / mobile number",
+                    "account number": "account password",
+                    "otp": "password / otp",
+                    "verify": "confirm / verify / update",
+                    "link": "website / link / app"
+                }
+                for correct, confused in replacements.items():
+                    if correct in text.lower():
+                        text = text.replace(correct, confused)
+                        break
+            
+            elif error_type == "logical":
+                # Add logical inconsistency
+                logical_errors = [
+                    " I thought you said different earlier sir...",
+                    " Wait, didn't you say something else before?",
+                    " I'm confused, is this the same as what you said earlier?"
+                ]
+                if random.random() > 0.5:
+                    text += random.choice(logical_errors)
+        
+        return text
+    
+    def _inject_misremembering(self, text: str, scammer_context: str) -> str:
+        """Inject wrong details that scammer will need to correct"""
+        # Extract potential numbers/values from scammer context
+        import re
+        numbers = re.findall(r'\d+', scammer_context)
+        
+        if numbers and random.random() > 0.5:
+            # Repeat wrong number
+            wrong_number = str(int(numbers[0]) + random.randint(1, 5))
+            text += f" You said {wrong_number} right sir?"
+        
+        return text
     
     def should_show_confusion(self) -> bool:
         """Determine if victim should show confusion"""

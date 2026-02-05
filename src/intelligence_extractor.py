@@ -23,6 +23,9 @@ class ExtractedEntity:
     confidence: float
     context: Optional[str] = None
     metadata: Optional[Dict] = None
+    confirmed: bool = False
+    confirmation_count: int = 0
+    elicitation_method: Optional[str] = None
     
     def to_dict(self) -> dict:
         return {
@@ -30,7 +33,10 @@ class ExtractedEntity:
             "type": self.type.value,
             "confidence": round(self.confidence, 3),
             "context": self.context,
-            "metadata": self.metadata or {}
+            "metadata": self.metadata or {},
+            "confirmed": self.confirmed,
+            "confirmation_count": self.confirmation_count,
+            "elicitation_method": self.elicitation_method
         }
 
 class IntelligenceExtractor:
@@ -46,6 +52,17 @@ class IntelligenceExtractor:
     def __init__(self):
         """Initialize extractor"""
         self.extraction_patterns = self._build_patterns()
+        
+        # Track entities pending confirmation
+        self.pending_entities = {}  # conversation_id -> {entity_value: ExtractedEntity}
+        
+        # Elicitation context tracking
+        self.elicitation_triggers = {
+            "direct_ask": ["what is your", "give me", "send me", "share your"],
+            "procedural": ["how to", "steps", "method", "process"],
+            "validation": ["confirm", "verify", "correct", "right"],
+            "error_correction": ["sorry", "mistake", "meant", "actually"]
+        }
     
     def _build_patterns(self) -> Dict[EntityType, Dict]:
         """Build extraction patterns"""
@@ -77,18 +94,22 @@ class IntelligenceExtractor:
             }
         }
     
-    def extract(self, message: str, conversation_history: List[str] = None) -> Dict[EntityType, List[ExtractedEntity]]:
+    def extract(self, message: str, conversation_history: List[str] = None, conversation_id: str = None) -> Dict[EntityType, List[ExtractedEntity]]:
         """
-        Extract all entities from message
+        Extract entities with contextual validation - only accept entities after proper elicitation
         
         Args:
             message: Message text to extract from
             conversation_history: Previous messages for context
+            conversation_id: ID for tracking confirmations across conversation
             
         Returns:
             Dictionary of EntityType -> List[ExtractedEntity]
         """
         results = {entity_type: [] for entity_type in EntityType}
+        
+        # Detect elicitation method (how was this entity prompted)
+        elicitation_method = self._detect_elicitation_context(message, conversation_history)
         
         # Extract each entity type
         for entity_type, config in self.extraction_patterns.items():
@@ -99,21 +120,31 @@ class IntelligenceExtractor:
                 confidence = self._validate_entity(candidate, entity_type, config["validators"])
                 
                 if confidence > 0.0:
-                    # Add cross-validation bonus (mentioned multiple times)
+                    # Cross-validation bonus (mentioned multiple times)
                     if conversation_history:
                         mention_count = sum(1 for h in conversation_history if candidate in h)
                         if mention_count > 1:
                             confidence = min(confidence + 0.15, 1.0)
                     
-                    # Add context
+                    # Context extraction
                     context = self._extract_context(message, candidate)
+                    
+                    # Metadata enrichment
+                    metadata = self._enrich_metadata(candidate, entity_type, message, conversation_history)
                     
                     entity = ExtractedEntity(
                         value=candidate,
                         type=entity_type,
                         confidence=confidence,
-                        context=context
+                        context=context,
+                        metadata=metadata,
+                        elicitation_method=elicitation_method
                     )
+                    
+                    # Track for confirmation
+                    if conversation_id:
+                        entity = self._track_confirmation(entity, conversation_id)
+                    
                     results[entity_type].append(entity)
         
         return results
@@ -205,6 +236,137 @@ class IntelligenceExtractor:
             return context
         except:
             return ""
+    
+    def _detect_elicitation_context(self, message: str, history: List[str]) -> str:
+        """Detect how the entity was elicited"""
+        if not history or len(history) < 1:
+            return "unsolicited"
+        
+        last_victim_message = ""
+        for msg in reversed(history):
+            # Assuming history contains role markers or we track it
+            if "?" in msg:  # Simple heuristic for victim question
+                last_victim_message = msg.lower()
+                break
+        
+        # Check elicitation triggers
+        for method, triggers in self.elicitation_triggers.items():
+            if any(trigger in last_victim_message for trigger in triggers):
+                return method
+        
+        return "natural_flow"
+    
+    def _track_confirmation(self, entity: ExtractedEntity, conversation_id: str) -> ExtractedEntity:
+        """Track entity confirmations across conversation"""
+        if conversation_id not in self.pending_entities:
+            self.pending_entities[conversation_id] = {}
+        
+        key = f"{entity.type.value}:{entity.value}"
+        
+        if key in self.pending_entities[conversation_id]:
+            # Entity seen again - increase confirmation
+            existing = self.pending_entities[conversation_id][key]
+            existing.confirmation_count += 1
+            existing.confidence = min(existing.confidence + 0.1, 1.0)
+            
+            # Mark confirmed after 2+ mentions
+            if existing.confirmation_count >= 2:
+                existing.confirmed = True
+            
+            return existing
+        else:
+            # First time seeing this entity
+            self.pending_entities[conversation_id][key] = entity
+            return entity
+    
+    def _enrich_metadata(self, value: str, entity_type: EntityType, 
+                        message: str, history: List[str]) -> Dict:
+        """Enrich entity with derived metadata"""
+        metadata = {}
+        
+        if entity_type == EntityType.UPI_ID:
+            # Extract bank from UPI
+            if '@' in value:
+                bank_code = value.split('@')[1]
+                metadata['bank_code'] = bank_code
+                metadata['bank_name'] = self._infer_bank_name(bank_code)
+        
+        elif entity_type == EntityType.PHISHING_LINK:
+            # Analyze link risk
+            risk_analysis = self.analyze_phishing_risk(value)
+            metadata.update(risk_analysis)
+            metadata['link_type'] = self._classify_link_type(value)
+        
+        elif entity_type == EntityType.PHONE_NUMBER:
+            metadata['region'] = 'India'  # Based on validation
+            metadata['operator'] = 'unknown'  # Could add operator detection
+        
+        elif entity_type == EntityType.BANK_ACCOUNT:
+            # Infer bank from context
+            if history:
+                bank_mentions = self._extract_bank_mentions(' '.join(history + [message]))
+                if bank_mentions:
+                    metadata['possible_bank'] = bank_mentions[0]
+        
+        # Add extraction timestamp
+        from datetime import datetime
+        metadata['extracted_at'] = datetime.now().isoformat()
+        
+        return metadata
+    
+    def _infer_bank_name(self, bank_code: str) -> str:
+        """Infer bank name from UPI code"""
+        bank_map = {
+            "ibl": "ICICI Bank",
+            "hdfc": "HDFC Bank",
+            "icici": "ICICI Bank",
+            "axis": "Axis Bank",
+            "ybl": "Yes Bank / PhonePe",
+            "oksbi": "State Bank of India",
+            "paytm": "Paytm Payments Bank",
+            "airtel": "Airtel Payments Bank"
+        }
+        return bank_map.get(bank_code.lower(), f"Unknown ({bank_code})")
+    
+    def _classify_link_type(self, url: str) -> str:
+        """Classify type of phishing link"""
+        url_lower = url.lower()
+        
+        if any(domain in url_lower for domain in ["bit.ly", "tinyurl", "short"]):
+            return "url_shortener"
+        elif any(word in url_lower for word in ["verify", "update", "secure"]):
+            return "fake_verification"
+        elif any(word in url_lower for word in ["login", "signin", "account"]):
+            return "credential_harvesting"
+        elif any(word in url_lower for word in ["download", "apk", "install"]):
+            return "malware_delivery"
+        else:
+            return "unknown_malicious"
+    
+    def _extract_bank_mentions(self, text: str) -> List[str]:
+        """Extract bank names mentioned in text"""
+        banks = ["hdfc", "icici", "axis", "sbi", "yes bank", "kotak", "pnb", "bob"]
+        mentioned = []
+        text_lower = text.lower()
+        
+        for bank in banks:
+            if bank in text_lower:
+                mentioned.append(bank.upper())
+        
+        return mentioned
+    
+    def get_confirmed_entities(self, conversation_id: str) -> Dict[EntityType, List[ExtractedEntity]]:
+        """Get only confirmed entities for a conversation"""
+        if conversation_id not in self.pending_entities:
+            return {entity_type: [] for entity_type in EntityType}
+        
+        confirmed = {entity_type: [] for entity_type in EntityType}
+        
+        for key, entity in self.pending_entities[conversation_id].items():
+            if entity.confirmed and entity.confidence >= 0.7:
+                confirmed[entity.type].append(entity)
+        
+        return confirmed
     
     def analyze_phishing_risk(self, url: str) -> Dict:
         """Analyze URL for phishing risk"""

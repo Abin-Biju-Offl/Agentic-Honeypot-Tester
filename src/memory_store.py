@@ -72,6 +72,16 @@ class MemoryStore:
             "time_pressure_applied": False,
             "involvement_level": "single_scammer"
         }
+        
+        # Rolling conversation summary for memory compression
+        self.rolling_summary = {
+            "key_facts": [],  # Important facts to remember
+            "scammer_claims": [],  # What scammer claimed
+            "victim_responses": [],  # Key victim statements
+            "phase_transitions": []  # When phases changed
+        }
+        
+        self.compression_threshold = 10  # Compress every N messages
     
     def add_message(self, role: str, content: str, 
                    scam_indicators: List[str] = None,
@@ -92,6 +102,10 @@ class MemoryStore:
             for entity_type, entities in extracted_entities.items():
                 if entities:
                     self.mentioned_entities[entity_type].extend(entities)
+        
+        # Trigger compression if needed
+        if len(self.message_history) % self.compression_threshold == 0:
+            self._compress_memory()
         
         return message
     
@@ -253,6 +267,58 @@ class MemoryStore:
             "behavior_patterns": self.behavior_patterns,
             "operational_metrics": self.operational_metrics,
             "summary": self.get_memory_summary()
+        }
+    
+    def _compress_memory(self):
+        """Compress conversation history into rolling summary"""
+        if len(self.message_history) < self.compression_threshold:
+            return
+        
+        # Get messages since last compression
+        recent_messages = self.message_history[-self.compression_threshold:]
+        
+        # Extract key facts
+        for msg in recent_messages:
+            # Scammer claims
+            if msg.role == "scammer":
+                # Extract key claims (bank name, amount, urgency)
+                if any(kw in msg.content.lower() for kw in ["bank", "account", "upi"]):
+                    self.rolling_summary["scammer_claims"].append({
+                        "timestamp": msg.timestamp,
+                        "claim": msg.content[:100]  # First 100 chars
+                    })
+            
+            # Victim key responses
+            elif msg.role == "victim":
+                if "?" in msg.content:  # Questions asked
+                    self.rolling_summary["victim_responses"].append({
+                        "timestamp": msg.timestamp,
+                        "response": msg.content[:100]
+                    })
+            
+            # Extract entities as facts
+            if msg.extracted_entities:
+                for entity_type, entities in msg.extracted_entities.items():
+                    for entity in entities:
+                        fact = f"{entity_type}: {entity.get('value') if isinstance(entity, dict) else entity}"
+                        if fact not in self.rolling_summary["key_facts"]:
+                            self.rolling_summary["key_facts"].append(fact)
+        
+        # Keep only last 20 items in each category
+        for key in self.rolling_summary:
+            if isinstance(self.rolling_summary[key], list):
+                self.rolling_summary[key] = self.rolling_summary[key][-20:]
+    
+    def get_compressed_context(self) -> Dict:
+        """Get compressed conversation context for agent decision-making"""
+        return {
+            "total_turns": len(self.message_history),
+            "current_phase": self.current_state.current_strategy,
+            "key_facts": self.rolling_summary["key_facts"],
+            "recent_scammer_claims": self.rolling_summary["scammer_claims"][-3:],
+            "recent_victim_responses": self.rolling_summary["victim_responses"][-3:],
+            "extraction_score": self.calculate_extraction_score(),
+            "exposure_risk": self.current_state.honeypot_exposure_risk
         }
 
 class MemoryManager:

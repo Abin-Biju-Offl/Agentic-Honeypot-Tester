@@ -15,6 +15,7 @@ from src.conversation_engine import ConversationEngine
 from src.agent_controller import AgentController
 from src.memory_store import MemoryManager
 from src.intelligence_extractor import IntelligenceExtractor
+from src.llm_agent import LLMAgent
 
 # Initialize components
 app = Flask(__name__)
@@ -28,6 +29,13 @@ config = get_config()
 scam_detector = ScamDetectionEngine()
 memory_manager = MemoryManager()
 intelligence_extractor = IntelligenceExtractor()
+
+# Initialize LLM Agent (will use mock mode if no API key)
+llm_agent = LLMAgent(
+    api_key=os.getenv('GROQ_API_KEY'),
+    model=config.LLM_MODEL if hasattr(config, 'LLM_MODEL') else 'llama-3.3-70b-versatile',
+    use_groq=True
+)
 
 # Logging
 logging.basicConfig(level=config.LOG_LEVEL)
@@ -170,16 +178,21 @@ def process_message(conversation_id):
         persona_engine = get_persona(memory.persona_name)
         
         # Detect scam
-        detection_result = scam_detector.detect(message)
+        detection_result = scam_detector.detect(
+            message,
+            [m.content for m in memory.message_history],
+            conversation_id
+        )
         memory.update_state(
             scam_detected=detection_result.is_scam,
             scam_type=detection_result.scam_type.value
         )
         
-        # Extract intelligence
+        # Extract intelligence with confirmation tracking
         extracted = intelligence_extractor.extract(
             message,
-            [m.content for m in memory.message_history]
+            [m.content for m in memory.message_history],
+            conversation_id
         )
         
         # Add to memory
@@ -200,22 +213,76 @@ def process_message(conversation_id):
                     entity.metadata
                 )
         
-        # Agent decides strategy
+        # Agent decides strategy using LLM
         agent = AgentController(memory)
+        
+        # Get LLM-based strategic decision
+        llm_strategy = llm_agent.make_strategic_decision(
+            message,
+            detection_result.to_dict(),
+            {
+                'current_strategy': memory.current_state.current_strategy,
+                'message_count': len(memory.message_history),
+                'trust_level': persona_engine.persona.trust_level,
+                'honeypot_exposure_risk': memory.current_state.honeypot_exposure_risk,
+                'extraction_score': memory.calculate_extraction_score()
+            },
+            memory.extracted_intelligence
+        )
+        
+        # Use LLM recommendation but validate with rule-based safety
         decision = agent.decide_strategy(
             message,
             detection_result.to_dict(),
             {k.value: [e.to_dict() for e in v] for k, v in extracted.items()}
         )
         
-        # Generate response
-        conv_engine = ConversationEngine(persona_engine)
-        response = conv_engine.generate_response(
-            message,
-            decision.strategy_phase,
-            memory.get_memory_summary(),
-            []
+        # Override with LLM strategy if confident and safe
+        if llm_strategy.get('confidence', 0) > 0.75 and llm_strategy.get('risk_assessment') == 'low':
+            from src.agent_controller import StrategyPhase
+            try:
+                llm_phase = StrategyPhase(llm_strategy['recommended_phase'])
+                decision.strategy_phase = llm_phase
+                decision.reasoning = f"LLM: {llm_strategy['reasoning']}"
+            except:
+                pass  # Keep rule-based decision if LLM phase invalid
+        
+        # Evolve persona based on phase
+        persona_engine.evolve_persona_by_phase(
+            decision.strategy_phase.value,
+            len(memory.message_history)
         )
+        
+        # Generate response using LLM Agent
+        llm_response = llm_agent.generate_response(
+            message,
+            persona_engine.get_persona_info(),
+            {
+                'recent_messages': [
+                    {'role': m.role, 'content': m.content} 
+                    for m in memory.get_recent_messages(5)
+                ]
+            },
+            decision.strategy_phase.value,
+            memory.get_compressed_context()
+        )
+        
+        response = llm_response['response']
+        
+        # Apply semantic errors if appropriate
+        if persona_engine.persona.cognitive_decline > 0.3:
+            response = llm_agent.generate_semantic_error(
+                response,
+                message,
+                persona_engine.persona.cognitive_decline
+            )
+        
+        # Apply persona evolution based on phase
+        turn_count = len(memory.message_history) // 2
+        persona_engine.evolve_persona_by_phase(decision.strategy_phase.value, turn_count)
+        
+        # Apply semantic error injection
+        response = persona_engine.inject_semantic_errors(response, message)
         
         # Add victim response to memory
         memory.add_message(
@@ -228,6 +295,9 @@ def process_message(conversation_id):
         
         logger.info(f"Processed message for conversation {conversation_id}")
         
+        # Get confirmed entities for high-quality intelligence
+        confirmed_entities = intelligence_extractor.get_confirmed_entities(conversation_id)
+        
         return jsonify({
             "conversation_id": conversation_id,
             "timestamp": datetime.now().isoformat(),
@@ -237,14 +307,23 @@ def process_message(conversation_id):
                 "strategy_phase": decision.strategy_phase.value,
                 "confidence": decision.confidence,
                 "reasoning": decision.reasoning,
+                "llm_strategy": llm_strategy,
+                "generation_method": llm_response.get('generation_method', 'llm'),
                 "behavioral_cues": {
                     "response_delay_ms": delay_ms,
                     "emotional_tone": persona_engine.persona.emotional_state.value,
-                    "typing_indicators": True
+                    "typing_indicators": True,
+                    "cognitive_state": {
+                        "fatigue": round(persona_engine.persona.fatigue_level, 2),
+                        "trust": round(persona_engine.persona.trust_level, 2),
+                        "confusion": round(persona_engine.persona.confusion_rate, 2)
+                    }
                 }
             },
             "intelligence_extracted": {k.value: [e.to_dict() for e in v] for k, v in extracted.items()},
-            "memory_state": memory.get_memory_summary()
+            "confirmed_intelligence": {k.value: [e.to_dict() for e in v] for k, v in confirmed_entities.items()},
+            "memory_state": memory.get_memory_summary(),
+            "compressed_context": memory.get_compressed_context()
         })
     
     except Exception as e:

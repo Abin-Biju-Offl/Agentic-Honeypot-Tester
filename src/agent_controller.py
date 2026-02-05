@@ -35,10 +35,24 @@ class AgentController:
     MAX_CONVERSATION_TURNS = 50
     CONVERSATION_TIMEOUT_MINUTES = 60
     
+    # Multi-signal risk thresholds
+    RISK_SIGNAL_THRESHOLDS = {
+        "excessive_personal_info": 0.3,
+        "repeated_same_questions": 0.25,
+        "advanced_detection_risk": 0.35,
+        "time_anomaly": 0.15
+    }
+    
     def __init__(self, memory_store):
         """Initialize agent controller"""
         self.memory = memory_store
         self.decisions_history = []
+        self.risk_signals = {
+            "response_times": [],
+            "question_patterns": [],
+            "entity_request_count": 0,
+            "suspicious_behavior_count": 0
+        }
         
     def decide_strategy(self, scammer_message: str, 
                        scam_detection_result: Dict,
@@ -211,25 +225,50 @@ class AgentController:
         return False
     
     def _check_safety_threshold(self, extracted_entities: Dict) -> bool:
-        """Check if safety threshold is breached"""
-        # Safety threshold breached if:
-        # 1. Too much sensitive information extracted
-        # 2. Honeypot exposure risk is high
-        # 3. Scammer showing signs of advanced knowledge
+        """Multi-signal exposure risk model"""
+        total_risk = 0.0
+        risk_factors = []
         
+        # Signal 1: Too much sensitive information extracted
         phone_count = len(extracted_entities.get("phone_numbers", []))
         upi_count = len(extracted_entities.get("upi_ids", []))
         account_count = len(extracted_entities.get("bank_accounts", []))
         
-        # If we have too many phone numbers or accounts, safer to exit
         if phone_count > 3 or account_count > 2:
-            return True
+            total_risk += self.RISK_SIGNAL_THRESHOLDS["excessive_personal_info"]
+            risk_factors.append("excessive_extraction")
         
-        # Check honeypot exposure risk in memory
-        if self.memory.current_state.honeypot_exposure_risk > self.SAFETY_THRESHOLD:
-            return True
+        # Signal 2: Repeated same question pattern (honeypot testing)
+        if len(self.memory.message_history) >= 5:
+            recent_messages = [m.content.lower() for m in self.memory.message_history[-5:] if m.role == "scammer"]
+            unique_msgs = len(set(recent_messages))
+            if unique_msgs < len(recent_messages) * 0.6:
+                total_risk += self.RISK_SIGNAL_THRESHOLDS["repeated_same_questions"]
+                risk_factors.append("repeated_patterns")
         
-        return False
+        # Signal 3: Advanced detection risk (scammer probing for bot)
+        detection_keywords = ["bot", "automated", "real person", "prove", "photo"]
+        scammer_messages = [m.content.lower() for m in self.memory.message_history if m.role == "scammer"]
+        if any(keyword in ' '.join(scammer_messages) for keyword in detection_keywords):
+            total_risk += self.RISK_SIGNAL_THRESHOLDS["advanced_detection_risk"]
+            risk_factors.append("bot_detection_attempt")
+        
+        # Signal 4: Time-based anomaly (extremely fast responses suggesting automation check)
+        if len(self.risk_signals["response_times"]) >= 3:
+            avg_response = sum(self.risk_signals["response_times"][-3:]) / 3
+            if avg_response < 2.0:  # Less than 2 seconds average
+                total_risk += self.RISK_SIGNAL_THRESHOLDS["time_anomaly"]
+                risk_factors.append("suspicious_timing")
+        
+        # Update memory with risk assessment
+        self.memory.update_state(exposure_risk=total_risk)
+        
+        # Log risk factors
+        if risk_factors:
+            self.memory.add_operational_metric("exposure_risk_factors", risk_factors)
+        
+        # Check against threshold
+        return total_risk > self.SAFETY_THRESHOLD
     
     def get_response_guidance(self, strategy_phase: StrategyPhase) -> Dict:
         """Get guidance on how victim should respond"""

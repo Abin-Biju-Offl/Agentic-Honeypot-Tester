@@ -32,6 +32,13 @@ class Config:
     MAX_CONVERSATION_TURNS = int(os.getenv("MAX_CONVERSATION_TURNS", 50))
     CONVERSATION_TIMEOUT_MINUTES = int(os.getenv("CONVERSATION_TIMEOUT_MINUTES", 60))
     
+    # LLM Agent Configuration
+    LLM_MODEL = os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")  # or 'mixtral-8x7b-32768' for faster
+    LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", 0.7))
+    LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", 150))
+    GROQ_API_BASE = os.getenv("GROQ_API_BASE", "https://api.groq.com/openai/v1")
+    USE_LLM_MOCK = os.getenv("GROQ_API_KEY", "gsk-demo-key") == "gsk-demo-key"
+    
     # Intelligence Extraction
     MIN_ENTITY_CONFIDENCE = float(os.getenv("MIN_ENTITY_CONFIDENCE", 0.75))
     ENABLE_REGEX_EXTRACTION = os.getenv("ENABLE_REGEX_EXTRACTION", "true").lower() == "true"
